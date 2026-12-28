@@ -1,0 +1,414 @@
+package com.ironmanmenuicons;
+
+import com.google.gson.Gson;
+import com.google.inject.Guice;
+import com.google.inject.Injector;
+import com.google.inject.Provider;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import net.runelite.api.ChatMessageType;
+import net.runelite.api.Client;
+import net.runelite.api.Menu;
+import net.runelite.api.MenuEntry;
+import net.runelite.api.Player;
+import net.runelite.api.WorldType;
+import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.MenuOpened;
+import net.runelite.api.gameval.VarbitID;
+import net.runelite.client.callback.ClientThread;
+import net.runelite.client.eventbus.EventBus;
+import net.runelite.client.hiscore.HiscoreClient;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+import org.junit.After;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+import org.junit.Before;
+import org.junit.Test;
+import org.mockito.Mockito;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/**
+ * Runs the plugin on RuneLite's real event bus and hiscore client. Only the game and the network are simulated.
+ */
+public class IronmanMenuIconsPluginTest
+{
+	private static final String IRON = "hiscore_oldschool_ironman";
+	private static final String NORMAL = "hiscore_oldschool";
+	private static final String HARDCORE = "hiscore_oldschool_hardcore_ironman";
+	private static final String ULTIMATE = "hiscore_oldschool_ultimate";
+
+	private final Client client = mock(Client.class);
+	private final Queue<Runnable> clientThreadQueue = new ConcurrentLinkedQueue<>();
+	private final EventBus eventBus = new EventBus(e ->
+	{
+		throw new AssertionError(e);
+	});
+
+	private final Map<String, Long> hiscores = new ConcurrentHashMap<>();
+	private final List<String> requests = new CopyOnWriteArrayList<>();
+	private volatile int errorCode;
+	private volatile CountDownLatch networkGate = new CountDownLatch(0);
+	private boolean lookupEnabled = true;
+
+	private OkHttpClient okHttp;
+	private IronmanMenuIconsPlugin plugin;
+
+	@Before
+	public void before()
+	{
+		okHttp = new OkHttpClient.Builder().addInterceptor(chain ->
+		{
+			String board = chain.request().url().pathSegments().get(0).substring(2);
+			String player = chain.request().url().queryParameter("player");
+			requests.add(board + ":" + player);
+			try
+			{
+				networkGate.await(5, TimeUnit.SECONDS);
+			}
+			catch (InterruptedException e)
+			{
+				throw new java.io.IOException(e);
+			}
+			Long xp = hiscores.get(board + ":" + player);
+			int code = errorCode != 0 ? errorCode : xp == null ? 404 : 200;
+			String json = "{\"skills\":[{\"id\":0,\"name\":\"Overall\",\"rank\":5,\"level\":1500,\"xp\":" + xp
+				+ "}],\"activities\":[]}";
+			return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(code).message("")
+				.body(ResponseBody.create(MediaType.parse("application/json"), json)).build();
+		}).build();
+
+		ClientThread clientThread = mock(ClientThread.class);
+		doAnswer(i -> clientThreadQueue.add(i.getArgument(0))).when(clientThread).invokeLater(any(Runnable.class));
+		doAnswer(i -> clientThreadQueue.add(i.getArgument(0))).when(clientThread).invoke(any(Runnable.class));
+
+		Injector injector = Guice.createInjector(binder ->
+		{
+			binder.bind(Client.class).toInstance(client);
+			binder.bind(ClientThread.class).toInstance(clientThread);
+			binder.bind(OkHttpClient.class).toInstance(okHttp);
+			binder.bind(Gson.class).toInstance(new Gson());
+			Provider<HiscoreClient> hiscoreClient = binder.getProvider(HiscoreClient.class);
+			binder.bind(HiscoreAccountTypeLookup.class)
+				.toProvider(() -> new HiscoreAccountTypeLookup(hiscoreClient.get(), 300));
+			binder.bind(IronmanMenuIconsConfig.class).toInstance(new IronmanMenuIconsConfig()
+			{
+				@Override
+				public boolean hiscoreLookup()
+				{
+					return lookupEnabled;
+				}
+			});
+		});
+		plugin = injector.getInstance(IronmanMenuIconsPlugin.class);
+		when(client.getWorldType()).thenReturn(EnumSet.of(WorldType.MEMBERS));
+		plugin.startUp();
+		eventBus.register(plugin);
+	}
+
+	@After
+	public void after()
+	{
+		networkGate.countDown();
+		okHttp.dispatcher().executorService().shutdownNow();
+	}
+
+	@Test
+	public void ironmanSeenInChatNeedsNoRequest()
+	{
+		chat(ChatMessageType.CLAN_CHAT, "<img=41>Iron\u00A0Bob");
+		assertEquals("<col=ffffff><img=41>Iron Bob<col=ff00>  (level-90)", open("Iron Bob")[0].getTarget());
+		assertTrue(requests.isEmpty());
+	}
+
+	@Test
+	public void normalPlayerSeenInPublicChatNeedsNoRequest()
+	{
+		chat(ChatMessageType.PUBLICCHAT, "Bob");
+		assertEquals(target("Bob"), open("Bob")[0].getTarget());
+		assertTrue(requests.isEmpty());
+	}
+
+	@Test
+	public void missingIconElsewhereIsNotProof() throws Exception
+	{
+		rank(IRON, "Bob", 100);
+		rank(NORMAL, "Bob", 100);
+		chat(ChatMessageType.FRIENDSCHAT, "Bob");
+		chat(ChatMessageType.PUBLICCHAT, "<img=0>Bob");
+		assertEquals("<img=2>", iconAfterLookup("Bob"));
+	}
+
+	@Test
+	public void eachIronmanTypeFromHiscores() throws Exception
+	{
+		for (String name : Arrays.asList("Iron", "Hard", "Ult", "Dead hc", "Ex iron", "Ex ult"))
+		{
+			rank(IRON, name, 500);
+			rank(NORMAL, name, name.equals("Ex iron") ? 501 : 500);
+		}
+		rank(HARDCORE, "Hard", 500);
+		rank(HARDCORE, "Dead hc", 300);
+		rank(ULTIMATE, "Ult", 500);
+		rank(ULTIMATE, "Ex ult", 300);
+		rank(NORMAL, "Main", 500);
+
+		assertEquals("<img=2>", iconAfterLookup("Iron"));
+		assertEquals("<img=10>", iconAfterLookup("Hard"));
+		assertEquals("<img=3>", iconAfterLookup("Ult"));
+		assertEquals("<img=2>", iconAfterLookup("Dead hc"));
+		assertEquals("<img=2>", iconAfterLookup("Ex ult"));
+		assertEquals("", iconAfterLookup("Ex iron"));
+
+		requests.clear();
+		assertEquals("", iconAfterLookup("Main"));
+		assertEquals("a normal player costs one request", 1, requests.size());
+	}
+
+	@Test
+	public void openMenuUpdatesInPlaceAndResultIsReused() throws Exception
+	{
+		rank(IRON, "Bob", 100);
+		rank(NORMAL, "Bob", 100);
+		MenuEntry[] menu = open("Bob", "Bob", null);
+		assertEquals(target("Bob") + MenuTargets.ICON_SPACE, menu[0].getTarget());
+		settle();
+		assertEquals("<col=ffffff><img=2>Bob<col=ff00>  (level-90)", menu[0].getTarget());
+		assertEquals(menu[0].getTarget(), menu[1].getTarget());
+		assertEquals("Walk target", menu[2].getTarget());
+		int count = requests.size();
+		assertEquals("<col=ffffff><img=2>Bob<col=ff00>  (level-90)", open("Bob")[0].getTarget());
+		settle();
+		assertEquals(count, requests.size());
+	}
+
+	@Test
+	public void lateResultDoesNotTouchAnotherPlayersMenu() throws Exception
+	{
+		rank(IRON, "Bob", 100);
+		rank(NORMAL, "Bob", 100);
+		networkGate = new CountDownLatch(1);
+		open("Bob");
+		open("Bob");
+		chat(ChatMessageType.PUBLICCHAT, "Alice");
+		MenuEntry[] alice = open("Alice");
+		networkGate.countDown();
+		settle();
+		assertEquals(target("Alice"), alice[0].getTarget());
+		assertEquals("reopening must not repeat a pending lookup", 1,
+			requests.stream().filter(r -> r.equals(IRON + ":Bob")).count());
+	}
+
+	@Test
+	public void stackOfPlayersIsLimited() throws Exception
+	{
+		open("A", "B", "C", "D", "E", "F");
+		settle();
+		assertEquals(IronmanMenuIconsPlugin.MAX_LOOKUPS_PER_MENU, requests.size());
+		assertTrue("top of the menu goes first", requests.contains(IRON + ":F"));
+	}
+
+	@Test
+	public void failurePausesLookups() throws Exception
+	{
+		errorCode = 503;
+		MenuEntry[] menu = open("Bob");
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+		while (clientThreadQueue.isEmpty())
+		{
+			assertTrue("failure was never reported", System.nanoTime() < deadline);
+			Thread.sleep(5);
+		}
+		settle();
+		assertEquals("", icon(menu[0]));
+		open("Alice");
+		settle();
+		assertEquals(1, requests.size());
+	}
+
+	@Test
+	public void nothingHappensInPvpOrOtherGameModes() throws Exception
+	{
+		chat(ChatMessageType.PUBLICCHAT, "<img=2>Bob");
+		for (int varbit : new int[]{VarbitID.INSIDE_WILDERNESS, VarbitID.PVP_AREA_CLIENT})
+		{
+			when(client.getVarbitValue(varbit)).thenReturn(1);
+			assertEquals(target("Bob"), open("Bob")[0].getTarget());
+			assertEquals(target("Alice"), open("Alice")[0].getTarget());
+			when(client.getVarbitValue(varbit)).thenReturn(0);
+		}
+		for (WorldType type : new WorldType[]{WorldType.PVP, WorldType.DEADMAN,
+			WorldType.SEASONAL, WorldType.TOURNAMENT_WORLD, WorldType.BETA_WORLD, WorldType.LAST_MAN_STANDING})
+		{
+			when(client.getWorldType()).thenReturn(EnumSet.of(type));
+			assertEquals(type.name(), target("Bob"), open("Bob")[0].getTarget());
+			assertEquals(type.name(), target("Alice"), open("Alice")[0].getTarget());
+		}
+		settle();
+		assertTrue(requests.isEmpty());
+	}
+
+	@Test
+	public void enteringWildernessDuringLookupHidesResult() throws Exception
+	{
+		rank(IRON, "Bob", 100);
+		rank(NORMAL, "Bob", 100);
+		MenuEntry[] menu = open("Bob");
+		when(client.getVarbitValue(VarbitID.INSIDE_WILDERNESS)).thenReturn(1);
+		settle();
+		assertEquals("", icon(menu[0]));
+	}
+
+	@Test
+	public void settingTurnsRequestsOff() throws Exception
+	{
+		lookupEnabled = false;
+		assertEquals(target("Bob"), open("Bob")[0].getTarget());
+		settle();
+		assertTrue(requests.isEmpty());
+	}
+
+	@Test
+	public void shutdownDropsLateResultsAndMemory() throws Exception
+	{
+		rank(IRON, "Bob", 100);
+		rank(NORMAL, "Bob", 100);
+		chat(ChatMessageType.PUBLICCHAT, "<img=2>Alice");
+		MenuEntry[] menu = open("Bob");
+		eventBus.unregister(plugin);
+		plugin.shutDown();
+		settle();
+		assertEquals("", icon(menu[0]));
+		lookupEnabled = false;
+		plugin.startUp();
+		eventBus.register(plugin);
+		assertEquals(target("Alice"), open("Alice")[0].getTarget());
+	}
+
+	@Test
+	public void entriesAreNeverAddedRemovedOrReordered() throws Exception
+	{
+		rank(IRON, "Bob", 100);
+		rank(NORMAL, "Bob", 100);
+		MenuEntry[] menu = open("Bob", null, "Alice");
+		MenuEntry[] before = menu.clone();
+		settle();
+		assertTrue(Arrays.equals(before, menu));
+		Mockito.verify(client.getMenu(), Mockito.never()).setMenuEntries(any());
+		Mockito.verify(client.getMenu(), Mockito.never()).createMenuEntry(Mockito.anyInt());
+		for (MenuEntry entry : menu)
+		{
+			Mockito.verify(entry, Mockito.never()).setOption(anyString());
+			Mockito.verify(entry, Mockito.never()).setType(any());
+			Mockito.verify(entry, Mockito.never()).setDeprioritized(Mockito.anyBoolean());
+		}
+	}
+
+	private void rank(String board, String name, long xp)
+	{
+		hiscores.put(board + ":" + name, xp);
+	}
+
+	private void chat(ChatMessageType type, String sender)
+	{
+		ChatMessage message = new ChatMessage();
+		message.setType(type);
+		message.setName(sender);
+		message.setMessage("hi");
+		eventBus.post(message);
+	}
+
+	private static String target(String name)
+	{
+		return "<col=ffffff>" + name + "<col=ff00>  (level-90)";
+	}
+
+	/**
+	 * Opens a menu with an entry for each name. A null name makes an entry that is not about a player.
+	 */
+	private MenuEntry[] open(String... names)
+	{
+		MenuEntry[] entries = new MenuEntry[names.length];
+		for (int i = 0; i < names.length; i++)
+		{
+			entries[i] = entry(names[i]);
+		}
+		Menu menu = mock(Menu.class);
+		when(menu.getMenuEntries()).thenReturn(entries);
+		when(client.getMenu()).thenReturn(menu);
+		when(client.isMenuOpen()).thenReturn(true);
+		MenuOpened event = new MenuOpened();
+		event.setMenuEntries(entries);
+		eventBus.post(event);
+		return entries;
+	}
+
+	private static MenuEntry entry(String name)
+	{
+		MenuEntry entry = mock(MenuEntry.class);
+		String[] text = {name == null ? "Walk target" : target(name)};
+		when(entry.getTarget()).thenAnswer(i -> text[0]);
+		when(entry.setTarget(anyString())).thenAnswer(i ->
+		{
+			text[0] = i.getArgument(0);
+			return entry;
+		});
+		if (name != null)
+		{
+			Player player = mock(Player.class);
+			when(player.getName()).thenReturn(name);
+			when(entry.getPlayer()).thenReturn(player);
+		}
+		return entry;
+	}
+
+	private String iconAfterLookup(String name) throws InterruptedException
+	{
+		MenuEntry[] menu = open(name);
+		settle();
+		return icon(menu[0]);
+	}
+
+	private static String icon(MenuEntry entry)
+	{
+		AccountType type = AccountType.fromText(entry.getTarget());
+		return type == null ? "" : type.getIconTag();
+	}
+
+	/**
+	 * Waits for the network to go quiet, then runs what was sent to the client thread.
+	 */
+	private void settle() throws InterruptedException
+	{
+		int quiet = 0;
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+		while (quiet < 5)
+		{
+			assertTrue("network did not settle", System.nanoTime() < deadline);
+			quiet = okHttp.dispatcher().runningCallsCount() == 0 ? quiet + 1 : 0;
+			Thread.sleep(5);
+		}
+		Queue<Runnable> tasks = new ArrayDeque<>();
+		for (Runnable r; (r = clientThreadQueue.poll()) != null; )
+		{
+			tasks.add(r);
+		}
+		tasks.forEach(Runnable::run);
+	}
+}

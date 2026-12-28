@@ -1,0 +1,95 @@
+package com.ironmanmenuicons;
+
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
+import javax.inject.Inject;
+import net.runelite.client.hiscore.HiscoreClient;
+import net.runelite.client.hiscore.HiscoreEndpoint;
+import net.runelite.client.hiscore.HiscoreResult;
+import net.runelite.client.hiscore.HiscoreSkill;
+import net.runelite.client.hiscore.Skill;
+
+/**
+ * Works out an account type from the official hiscores.
+ * <p>
+ * Players stay on the ironman hiscores after giving up their status, but their experience there stops updating.
+ * They are therefore only treated as an ironman while that experience still matches the normal hiscores. The same
+ * comparison separates current hardcore and ultimate ironmen from those who have lost that status.
+ */
+class HiscoreAccountTypeLookup
+{
+	private static final long NOT_RANKED = -1;
+	private static final long TIMEOUT_MILLIS = 10_000;
+
+	private final HiscoreClient hiscoreClient;
+	private final long timeoutMillis;
+
+	@Inject
+	HiscoreAccountTypeLookup(HiscoreClient hiscoreClient)
+	{
+		this(hiscoreClient, TIMEOUT_MILLIS);
+	}
+
+	HiscoreAccountTypeLookup(HiscoreClient hiscoreClient, long timeoutMillis)
+	{
+		this.hiscoreClient = hiscoreClient;
+		this.timeoutMillis = timeoutMillis;
+	}
+
+	/**
+	 * @return the account type, or empty if the player does not appear to be an ironman
+	 */
+	CompletableFuture<Optional<AccountType>> lookup(String playerName)
+	{
+		// HiscoreClient never completes its future when the hiscores answer with an error, so a timeout is required
+		return lookupType(playerName).orTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
+	}
+
+	private CompletableFuture<Optional<AccountType>> lookupType(String playerName)
+	{
+		// Most players are not ironmen, so this first request is usually the only one
+		return experience(playerName, HiscoreEndpoint.IRONMAN).thenCompose(ironmanXp ->
+		{
+			if (ironmanXp == NOT_RANKED)
+			{
+				return CompletableFuture.completedFuture(Optional.empty());
+			}
+
+			return experience(playerName, HiscoreEndpoint.NORMAL).thenCompose(normalXp ->
+			{
+				if (normalXp > ironmanXp)
+				{
+					return CompletableFuture.completedFuture(Optional.empty());
+				}
+				return lookupVariant(playerName, ironmanXp);
+			});
+		});
+	}
+
+	private CompletableFuture<Optional<AccountType>> lookupVariant(String playerName, long ironmanXp)
+	{
+		return experience(playerName, HiscoreEndpoint.HARDCORE_IRONMAN).thenCompose(hardcoreXp ->
+		{
+			if (hardcoreXp == ironmanXp)
+			{
+				return CompletableFuture.completedFuture(Optional.of(AccountType.HARDCORE_IRONMAN));
+			}
+
+			return experience(playerName, HiscoreEndpoint.ULTIMATE_IRONMAN).thenApply(ultimateXp ->
+				Optional.of(ultimateXp == ironmanXp ? AccountType.ULTIMATE_IRONMAN : AccountType.IRONMAN));
+		});
+	}
+
+	private CompletableFuture<Long> experience(String playerName, HiscoreEndpoint endpoint)
+	{
+		return hiscoreClient.lookupAsync(playerName, endpoint).thenApply(HiscoreAccountTypeLookup::overallExperience);
+	}
+
+	private static long overallExperience(@Nullable HiscoreResult result)
+	{
+		Skill overall = result == null ? null : result.getSkill(HiscoreSkill.OVERALL);
+		return overall == null || overall.getExperience() <= 0 ? NOT_RANKED : overall.getExperience();
+	}
+}
