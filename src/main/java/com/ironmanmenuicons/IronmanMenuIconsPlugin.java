@@ -1,10 +1,14 @@
 package com.ironmanmenuicons;
 
 import com.google.inject.Provides;
+import java.io.IOException;
 import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
@@ -20,6 +24,8 @@ import net.runelite.api.gameval.VarbitID;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ClientShutdown;
+import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.hiscore.HiscoreEndpoint;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
@@ -32,6 +38,7 @@ import net.runelite.client.util.Text;
 @Slf4j
 @PluginDescriptor(
 	name = "Ironman Menu Icons",
+	internalName = "ironman-menu-icons",
 	description = "Shows the ironman icon next to player names in the right-click menu",
 	tags = {"ironman", "hardcore", "ultimate", "group", "hcim", "uim", "gim", "menu", "right-click", "players"}
 )
@@ -48,6 +55,8 @@ public class IronmanMenuIconsPlugin extends Plugin
 	static final int FAILURES_BEFORE_PAUSE = 3;
 
 	private static final long PAUSE_AFTER_FAILURES = TimeUnit.SECONDS.toNanos(10);
+
+	private static final long SAVE_INTERVAL_MINUTES = 5;
 
 	private static final Set<ChatMessageType> PLAYER_CHAT = EnumSet.of(
 		ChatMessageType.PUBLICCHAT,
@@ -81,9 +90,19 @@ public class IronmanMenuIconsPlugin extends Plugin
 	@Inject
 	private HiscoreAccountTypeLookup hiscoreLookup;
 
-	// Everything below except active is only used on the client thread
-	private final AccountTypeCache cache = new AccountTypeCache(System::nanoTime);
+	@Inject
+	private ScheduledExecutorService executor;
+
+	private final AccountTypeCache cache = new AccountTypeCache(System::currentTimeMillis);
+	private final PlayerStore store = createStore();
+	private ScheduledFuture<?> saveTask;
+
+	// Only used on the executor, which has a single thread
+	private boolean loaded;
+
+	// Only used on the client thread
 	private final Set<String> pendingLookups = new HashSet<>();
+	private final Set<String> targetsWithOurIcon = new HashSet<>();
 	private int consecutiveFailures;
 	private long lastFailure;
 
@@ -95,22 +114,104 @@ public class IronmanMenuIconsPlugin extends Plugin
 		return configManager.getConfig(IronmanMenuIconsConfig.class);
 	}
 
+	PlayerStore createStore()
+	{
+		return new PlayerStore(this::getPluginDirectory);
+	}
+
 	@Override
 	protected void startUp()
 	{
 		active = true;
+		executor.execute(this::applySaveSetting);
+		saveTask = executor.scheduleWithFixedDelay(this::saveChanges, SAVE_INTERVAL_MINUTES, SAVE_INTERVAL_MINUTES,
+			TimeUnit.MINUTES);
 	}
 
 	@Override
 	protected void shutDown()
 	{
 		active = false;
+		saveTask.cancel(false);
+		executor.execute(() ->
+		{
+			saveChanges();
+			loaded = false;
+			cache.clear();
+		});
 		clientThread.invoke(() ->
 		{
-			cache.clear();
 			pendingLookups.clear();
+			targetsWithOurIcon.clear();
 			consecutiveFailures = 0;
 		});
+	}
+
+	@Subscribe
+	public void onClientShutdown(ClientShutdown event)
+	{
+		event.waitFor(executor.submit(this::saveChanges));
+	}
+
+	@Subscribe
+	public void onConfigChanged(ConfigChanged event)
+	{
+		if (IronmanMenuIconsConfig.GROUP.equals(event.getGroup())
+			&& IronmanMenuIconsConfig.SAVE_PLAYERS.equals(event.getKey()))
+		{
+			executor.execute(this::applySaveSetting);
+		}
+	}
+
+	/**
+	 * Loads the saved ironmen, or deletes them if saving is turned off.
+	 */
+	private void applySaveSetting()
+	{
+		try
+		{
+			if (!config.savePlayers())
+			{
+				loaded = false;
+				store.delete();
+			}
+			else if (!loaded)
+			{
+				cache.addSaved(store.load());
+				loaded = true;
+				// Includes anyone seen while saving was turned off
+				cache.markUnsaved();
+				saveChanges();
+			}
+		}
+		catch (IOException e)
+		{
+			log.warn("Could not load or delete saved ironmen", e);
+		}
+	}
+
+	private void saveChanges()
+	{
+		// Without a successful load, saving would overwrite names that could not be read
+		if (!loaded || !config.savePlayers())
+		{
+			return;
+		}
+
+		Map<String, AccountTypeCache.Entry> ironmen = cache.takeUnsaved();
+		if (ironmen == null)
+		{
+			return;
+		}
+		try
+		{
+			store.save(ironmen);
+		}
+		catch (IOException e)
+		{
+			cache.markUnsaved();
+			log.warn("Could not save ironmen", e);
+		}
 	}
 
 	@Subscribe
@@ -131,18 +232,19 @@ public class IronmanMenuIconsPlugin extends Plugin
 		AccountType type = AccountType.fromText(sender);
 		if (type != null)
 		{
-			cache.putFromChat(key, type);
+			cache.putFromGame(key, type);
 		}
 		else if (event.getType() == ChatMessageType.PUBLICCHAT && !AccountType.hasAnyIcon(sender))
 		{
 			// Ironmen always have their icon in public chat, so this player is not one
-			cache.putFromChat(key, null);
+			cache.putFromGame(key, null);
 		}
 	}
 
 	@Subscribe
 	public void onMenuOpened(MenuOpened event)
 	{
+		targetsWithOurIcon.clear();
 		if (!isAllowedHere())
 		{
 			return;
@@ -161,10 +263,14 @@ public class IronmanMenuIconsPlugin extends Plugin
 			}
 
 			String key = MenuTargets.toKey(name);
-			AccountTypeCache.Entry known = cache.get(key);
-			if (known != null)
+			AccountTypeCache.Entry known = findKnown(key, entry.getPlayer());
+			boolean hasIcon = known != null && known.getType() != null;
+			if (hasIcon)
 			{
 				addIcon(entry, name, known.getType());
+			}
+			if (known != null && !cache.needsCheck(known))
+			{
 				continue;
 			}
 
@@ -177,15 +283,47 @@ public class IronmanMenuIconsPlugin extends Plugin
 				lookups++;
 				startLookup(key, Text.toJagexName(name));
 			}
-			entry.setTarget(MenuTargets.reserveSpace(entry.getTarget()));
+			if (!hasIcon)
+			{
+				entry.setTarget(MenuTargets.reserveSpace(entry.getTarget()));
+			}
 		}
+	}
+
+	@Nullable
+	private AccountTypeCache.Entry findKnown(String key, Player player)
+	{
+		AccountTypeCache.Entry known = cache.get(key);
+		if (known != null && known.getType() != null && known.isFromGame() && !cache.needsCheck(known))
+		{
+			return known;
+		}
+
+		AccountType worn = IronmanArmour.getType(player);
+		if (worn == null)
+		{
+			return known;
+		}
+		cache.putFromGame(key, worn);
+		return cache.get(key);
 	}
 
 	private void startLookup(String key, String name)
 	{
 		pendingLookups.add(key);
-		hiscoreLookup.lookup(name).whenComplete((type, error) ->
-			clientThread.invokeLater(() -> finishLookup(key, type, error)));
+		hiscoreLookup.lookup(name, () -> clientThread.invokeLater(() -> showEarlyIcon(key)))
+			.whenComplete((type, error) -> clientThread.invokeLater(() -> finishLookup(key, type, error)));
+	}
+
+	/**
+	 * Shows the standard icon while the exact type is still being looked up. This is not remembered.
+	 */
+	private void showEarlyIcon(String key)
+	{
+		if (active && pendingLookups.contains(key) && cache.get(key) == null)
+		{
+			updateOpenMenu(key, AccountType.IRONMAN);
+		}
 	}
 
 	private void finishLookup(String key, @Nullable Optional<AccountType> type, @Nullable Throwable error)
@@ -202,25 +340,21 @@ public class IronmanMenuIconsPlugin extends Plugin
 			cache.putFailure(key);
 			consecutiveFailures++;
 			lastFailure = System.nanoTime();
-		}
-		else
-		{
-			consecutiveFailures = 0;
-			cache.putFromHiscores(key, type.orElse(null));
-		}
-
-		updateOpenMenu(key);
-	}
-
-	private void updateOpenMenu(String key)
-	{
-		if (!client.isMenuOpen() || !isAllowedHere())
-		{
 			return;
 		}
 
+		consecutiveFailures = 0;
+		cache.putFromHiscores(key, type.orElse(null));
 		AccountTypeCache.Entry known = cache.get(key);
-		if (known == null || known.getType() == null)
+		updateOpenMenu(key, known == null ? null : known.getType());
+	}
+
+	/**
+	 * Adds, replaces or removes this plugin's icon for one player if the menu is still open.
+	 */
+	private void updateOpenMenu(String key, @Nullable AccountType type)
+	{
+		if (!client.isMenuOpen() || !isAllowedHere())
 		{
 			return;
 		}
@@ -228,19 +362,33 @@ public class IronmanMenuIconsPlugin extends Plugin
 		for (MenuEntry entry : client.getMenu().getMenuEntries())
 		{
 			String name = playerName(entry);
-			if (name != null && key.equals(MenuTargets.toKey(name)))
+			if (name == null || !key.equals(MenuTargets.toKey(name)))
 			{
-				entry.setTarget(MenuTargets.releaseSpace(entry.getTarget()));
-				addIcon(entry, name, known.getType());
+				continue;
+			}
+
+			String target = entry.getTarget();
+			if (targetsWithOurIcon.contains(target))
+			{
+				target = MenuTargets.removeIcon(target);
+			}
+			entry.setTarget(MenuTargets.releaseSpace(target));
+			if (type != null)
+			{
+				addIcon(entry, name, type);
 			}
 		}
 	}
 
-	private static void addIcon(MenuEntry entry, String name, @Nullable AccountType type)
+	private void addIcon(MenuEntry entry, String name, AccountType type)
 	{
-		if (type != null)
+		String target = entry.getTarget();
+		String withIcon = MenuTargets.addIcon(target, name, type);
+		// Unchanged if another plugin has already added an icon
+		if (!withIcon.equals(target))
 		{
-			entry.setTarget(MenuTargets.addIcon(entry.getTarget(), name, type));
+			entry.setTarget(withIcon);
+			targetsWithOurIcon.add(withIcon);
 		}
 	}
 

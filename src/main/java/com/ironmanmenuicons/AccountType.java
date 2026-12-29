@@ -50,6 +50,11 @@ enum AccountType
 		return null;
 	}
 
+	boolean isGroup()
+	{
+		return this == GROUP_IRONMAN || this == HARDCORE_GROUP_IRONMAN || this == UNRANKED_GROUP_IRONMAN;
+	}
+
 	static boolean hasAnyIcon(String text)
 	{
 		return IMAGE_TAG.matcher(text).find();

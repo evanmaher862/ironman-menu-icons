@@ -64,6 +64,15 @@ final class MenuTargets
 		return target.substring(0, index) + type.getIconTag() + target.substring(index);
 	}
 
+	/**
+	 * Undoes {@link #addIcon}.
+	 */
+	static String removeIcon(String target)
+	{
+		AccountType type = AccountType.fromText(target);
+		return type == null ? target : target.replace(type.getIconTag(), "");
+	}
+
 	static String reserveSpace(String target)
 	{
 		return target.endsWith(ICON_SPACE) ? target : target + ICON_SPACE;

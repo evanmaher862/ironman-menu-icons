@@ -39,15 +39,22 @@ class HiscoreAccountTypeLookup
 	}
 
 	/**
+	 * @param onIronmanFound called as soon as the player is found on the ironman hiscores, before it is known whether
+	 * they still are an ironman and of which kind
 	 * @return the account type, or empty if the player does not appear to be an ironman
 	 */
-	CompletableFuture<Optional<AccountType>> lookup(String playerName)
+	CompletableFuture<Optional<AccountType>> lookup(String playerName, Runnable onIronmanFound)
 	{
 		// Most players are not ironmen, so this first request is usually the only one
 		return experience(playerName, HiscoreEndpoint.IRONMAN).thenCompose(ironmanXp ->
-			ironmanXp == NOT_RANKED
-				? CompletableFuture.completedFuture(Optional.empty())
-				: lookupVariant(playerName, ironmanXp));
+		{
+			if (ironmanXp == NOT_RANKED)
+			{
+				return CompletableFuture.completedFuture(Optional.empty());
+			}
+			onIronmanFound.run();
+			return lookupVariant(playerName, ironmanXp);
+		});
 	}
 
 	private CompletableFuture<Optional<AccountType>> lookupVariant(String playerName, long ironmanXp)

@@ -7,25 +7,34 @@ import com.google.inject.Provider;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.Menu;
 import net.runelite.api.MenuEntry;
 import net.runelite.api.Player;
+import net.runelite.api.PlayerComposition;
 import net.runelite.api.WorldType;
 import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.MenuOpened;
+import net.runelite.api.gameval.ItemID;
 import net.runelite.api.gameval.VarbitID;
+import net.runelite.api.kit.KitType;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.eventbus.EventBus;
+import net.runelite.client.events.ClientShutdown;
+import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.hiscore.HiscoreClient;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -34,11 +43,14 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 import org.junit.After;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -66,6 +78,40 @@ public class IronmanMenuIconsPluginTest
 	private volatile int errorCode;
 	private volatile CountDownLatch networkGate = new CountDownLatch(0);
 	private boolean lookupEnabled = true;
+	private boolean saveEnabled = true;
+	/**
+	 * Stands in for the file. Null when it does not exist.
+	 */
+	private Map<String, AccountTypeCache.Entry> file;
+	private Injector injector;
+
+	private class TestPlugin extends IronmanMenuIconsPlugin
+	{
+		@Override
+		PlayerStore createStore()
+		{
+			return new PlayerStore(null)
+			{
+				@Override
+				Map<String, AccountTypeCache.Entry> load()
+				{
+					return file == null ? new HashMap<>() : new HashMap<>(file);
+				}
+
+				@Override
+				void save(Map<String, AccountTypeCache.Entry> ironmen)
+				{
+					file = ironmen;
+				}
+
+				@Override
+				void delete()
+				{
+					file = null;
+				}
+			};
+		}
+	}
 
 	private OkHttpClient okHttp;
 	private IronmanMenuIconsPlugin plugin;
@@ -98,9 +144,24 @@ public class IronmanMenuIconsPluginTest
 		doAnswer(i -> clientThreadQueue.add(i.getArgument(0))).when(clientThread).invokeLater(any(Runnable.class));
 		doAnswer(i -> clientThreadQueue.add(i.getArgument(0))).when(clientThread).invoke(any(Runnable.class));
 
-		Injector injector = Guice.createInjector(binder ->
+		ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+		doAnswer(i ->
+		{
+			i.<Runnable>getArgument(0).run();
+			return null;
+		}).when(executor).execute(any(Runnable.class));
+		doAnswer(i ->
+		{
+			i.<Runnable>getArgument(0).run();
+			return CompletableFuture.completedFuture(null);
+		}).when(executor).submit(any(Runnable.class));
+		doAnswer(i -> mock(ScheduledFuture.class)).when(executor)
+			.scheduleWithFixedDelay(any(Runnable.class), anyLong(), anyLong(), any());
+
+		injector = Guice.createInjector(binder ->
 		{
 			binder.bind(Client.class).toInstance(client);
+			binder.bind(ScheduledExecutorService.class).toInstance(executor);
 			binder.bind(ClientThread.class).toInstance(clientThread);
 			binder.bind(OkHttpClient.class).toInstance(okHttp);
 			binder.bind(Gson.class).toInstance(new Gson());
@@ -114,12 +175,39 @@ public class IronmanMenuIconsPluginTest
 				{
 					return lookupEnabled;
 				}
+
+				@Override
+				public boolean savePlayers()
+				{
+					return saveEnabled;
+				}
 			});
 		});
-		plugin = injector.getInstance(IronmanMenuIconsPlugin.class);
 		when(client.getWorldType()).thenReturn(EnumSet.of(WorldType.MEMBERS));
+		start();
+	}
+
+	private void start()
+	{
+		plugin = new TestPlugin();
+		injector.injectMembers(plugin);
 		plugin.startUp();
 		eventBus.register(plugin);
+	}
+
+	private void stop()
+	{
+		eventBus.unregister(plugin);
+		plugin.shutDown();
+	}
+
+	private void setSaving(boolean enabled)
+	{
+		saveEnabled = enabled;
+		ConfigChanged event = new ConfigChanged();
+		event.setGroup(IronmanMenuIconsConfig.GROUP);
+		event.setKey(IronmanMenuIconsConfig.SAVE_PLAYERS);
+		eventBus.post(event);
 	}
 
 	@After
@@ -324,6 +412,7 @@ public class IronmanMenuIconsPluginTest
 	@Test
 	public void shutdownDropsLateResultsAndMemory() throws Exception
 	{
+		setSaving(false);
 		rank(IRON, "Bob", 100);
 		rank(NORMAL, "Bob", 100);
 		chat(ChatMessageType.PUBLICCHAT, "<img=2>Alice");
@@ -355,6 +444,173 @@ public class IronmanMenuIconsPluginTest
 			Mockito.verify(entry, Mockito.never()).setType(any());
 			Mockito.verify(entry, Mockito.never()).setDeprioritized(Mockito.anyBoolean());
 		}
+	}
+
+	@Test
+	public void earlyIconIsThenCorrected() throws Exception
+	{
+		rank(IRON, "Hard", 100);
+		rank(NORMAL, "Hard", 100);
+		rank(HARDCORE, "Hard", 100);
+		rank(IRON, "Ex iron", 100);
+		rank(NORMAL, "Ex iron", 200);
+		assertEquals("<img=2>", earlyIcon("Hard"));
+		assertEquals("<img=10>", icon(client.getMenu().getMenuEntries()[0]));
+		assertEquals("<img=2>", earlyIcon("Ex iron"));
+		assertEquals(target("Ex iron"), client.getMenu().getMenuEntries()[0].getTarget());
+		assertEquals("", iconAfterLookup("Ex iron"));
+	}
+
+	/**
+	 * Holds back the later requests, and returns the icon shown in the meantime.
+	 */
+	private String earlyIcon(String name) throws InterruptedException
+	{
+		requests.clear();
+		networkGate = new CountDownLatch(1);
+		MenuEntry[] menu = open(name);
+		waitForRequests(1);
+		CountDownLatch first = networkGate;
+		networkGate = new CountDownLatch(1);
+		first.countDown();
+		waitForRequests(4);
+		clientThreadQueue.remove().run();
+		String early = icon(menu[0]);
+		networkGate.countDown();
+		settle();
+		return early;
+	}
+
+	@Test
+	public void armourNeedsNoRequest() throws Exception
+	{
+		Object[][] cases = {
+			{KitType.HEAD, ItemID.GROUP_IRONMAN_HELM, "<img=41>"},
+			{KitType.TORSO, ItemID.HARDCORE_GROUP_IRONMAN_PLATEBODY05, "<img=42>"},
+			{KitType.HANDS, ItemID.GROUP_IRONMAN_GLOVES_UNRANKED, "<img=43>"},
+			{KitType.LEGS, ItemID.ULTIMATE_IRONMAN_PLATELEGS, "<img=3>"},
+			{KitType.HEAD, ItemID.HARDCORE_IRONMAN_HELM, "<img=10>"},
+			{KitType.TORSO, ItemID.IRONMAN_PLATEBODY, "<img=2>"},
+		};
+		for (int i = 0; i < cases.length; i++)
+		{
+			MenuEntry worn = entry("P" + i);
+			wear(worn, (KitType) cases[i][0], (int) cases[i][1]);
+			assertEquals(cases[i][2], icon(open(worn)[0]));
+			assertEquals("remembered without the armour", cases[i][2], icon(open("P" + i)[0]));
+		}
+		settle();
+		assertTrue(requests.isEmpty());
+	}
+
+	@Test
+	public void ordinaryArmourIsIgnored() throws Exception
+	{
+		MenuEntry entry = entry("Bob");
+		wear(entry, KitType.HEAD, ItemID.RUNE_FULL_HELM);
+		open(entry);
+		settle();
+		assertEquals("", icon(entry));
+		assertEquals(1, requests.size());
+	}
+
+	@Test
+	public void ironmenAreRememberedAfterARestart() throws Exception
+	{
+		chat(ChatMessageType.PUBLICCHAT, "<img=41>Gim");
+		chat(ChatMessageType.PUBLICCHAT, "Main");
+		stop();
+		assertEquals(java.util.Collections.singleton("gim"), file.keySet());
+		start();
+		assertEquals("<img=41>", icon(open("Gim")[0]));
+		settle();
+		assertTrue(requests.isEmpty());
+	}
+
+	@Test
+	public void closingTheClientSaves()
+	{
+		chat(ChatMessageType.PUBLICCHAT, "<img=41>Gim");
+		assertTrue(file.isEmpty());
+		ClientShutdown event = new ClientShutdown();
+		eventBus.post(event);
+		assertEquals(1, event.getTasks().size());
+		assertTrue(file.containsKey("gim"));
+	}
+
+	@Test
+	public void turningSavingOffDeletesAndStopsSaving()
+	{
+		chat(ChatMessageType.PUBLICCHAT, "<img=41>Gim");
+		eventBus.post(new ClientShutdown());
+		assertFalse(file.isEmpty());
+		setSaving(false);
+		assertNull(file);
+		chat(ChatMessageType.PUBLICCHAT, "<img=2>Bob");
+		eventBus.post(new ClientShutdown());
+		assertNull(file);
+		assertEquals("still known until the client closes", "<img=41>", icon(open("Gim")[0]));
+		stop();
+		assertNull(file);
+
+		start();
+		assertNull(file);
+		chat(ChatMessageType.PUBLICCHAT, "<img=2>Amy");
+		setSaving(true);
+		assertEquals(java.util.Collections.singleton("amy"), file.keySet());
+	}
+
+	@Test
+	public void startingWithSavingOffDeletesOldNames()
+	{
+		chat(ChatMessageType.PUBLICCHAT, "<img=41>Gim");
+		stop();
+		assertFalse(file.isEmpty());
+		saveEnabled = false;
+		start();
+		assertNull(file);
+	}
+
+	@Test
+	public void oldSavedIronmanIsShownWhileCheckedAgain() throws Exception
+	{
+		stop();
+		long lastWeek = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(7);
+		file.put("bob", new AccountTypeCache.Entry(AccountType.IRONMAN, false, lastWeek, 0));
+		file.put("gim", new AccountTypeCache.Entry(AccountType.GROUP_IRONMAN, true, lastWeek, 0));
+		start();
+		rank(IRON, "Bob", 100);
+		rank(NORMAL, "Bob", 200);
+		MenuEntry[] menu = open("Bob");
+		assertEquals("<img=2>", icon(menu[0]));
+		settle();
+		assertEquals("no longer an ironman", target("Bob"), menu[0].getTarget());
+		requests.clear();
+		assertEquals("<img=41>", icon(open("Gim")[0]));
+		settle();
+		assertTrue(requests.isEmpty());
+	}
+
+	@Test
+	public void anotherPluginsIconIsLeftAlone() throws Exception
+	{
+		rank(IRON, "Bob", 100);
+		rank(NORMAL, "Bob", 200);
+		MenuEntry entry = entry("Bob");
+		String other = "<col=ffffff><img=41>Bob";
+		entry.setTarget(other);
+		open(entry);
+		settle();
+		assertEquals(other, entry.getTarget());
+	}
+
+	private static void wear(MenuEntry entry, KitType slot, int item)
+	{
+		PlayerComposition composition = mock(PlayerComposition.class);
+		when(composition.getEquipmentId(any())).thenReturn(-1);
+		when(composition.getEquipmentId(slot)).thenReturn(item);
+		Player player = entry.getPlayer();
+		when(player.getPlayerComposition()).thenReturn(composition);
 	}
 
 	private void waitForRequests(int count) throws InterruptedException
@@ -411,6 +667,11 @@ public class IronmanMenuIconsPluginTest
 		{
 			entries[i] = entry(names[i]);
 		}
+		return open(entries);
+	}
+
+	private MenuEntry[] open(MenuEntry... entries)
+	{
 		Menu menu = mock(Menu.class);
 		when(menu.getMenuEntries()).thenReturn(entries);
 		when(client.getMenu()).thenReturn(menu);
