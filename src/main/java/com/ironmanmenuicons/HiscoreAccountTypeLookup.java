@@ -21,7 +21,7 @@ import net.runelite.client.hiscore.Skill;
 class HiscoreAccountTypeLookup
 {
 	private static final long NOT_RANKED = -1;
-	private static final long TIMEOUT_MILLIS = 10_000;
+	private static final long TIMEOUT_MILLIS = 5_000;
 
 	private final HiscoreClient hiscoreClient;
 	private final long timeoutMillis;
@@ -43,48 +43,40 @@ class HiscoreAccountTypeLookup
 	 */
 	CompletableFuture<Optional<AccountType>> lookup(String playerName)
 	{
-		// HiscoreClient never completes its future when the hiscores answer with an error, so a timeout is required
-		return lookupType(playerName).orTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
-	}
-
-	private CompletableFuture<Optional<AccountType>> lookupType(String playerName)
-	{
 		// Most players are not ironmen, so this first request is usually the only one
 		return experience(playerName, HiscoreEndpoint.IRONMAN).thenCompose(ironmanXp ->
-		{
-			if (ironmanXp == NOT_RANKED)
-			{
-				return CompletableFuture.completedFuture(Optional.empty());
-			}
-
-			return experience(playerName, HiscoreEndpoint.NORMAL).thenCompose(normalXp ->
-			{
-				if (normalXp > ironmanXp)
-				{
-					return CompletableFuture.completedFuture(Optional.empty());
-				}
-				return lookupVariant(playerName, ironmanXp);
-			});
-		});
+			ironmanXp == NOT_RANKED
+				? CompletableFuture.completedFuture(Optional.empty())
+				: lookupVariant(playerName, ironmanXp));
 	}
 
 	private CompletableFuture<Optional<AccountType>> lookupVariant(String playerName, long ironmanXp)
 	{
-		return experience(playerName, HiscoreEndpoint.HARDCORE_IRONMAN).thenCompose(hardcoreXp ->
-		{
-			if (hardcoreXp == ironmanXp)
-			{
-				return CompletableFuture.completedFuture(Optional.of(AccountType.HARDCORE_IRONMAN));
-			}
+		// Start all three before waiting for any of them
+		CompletableFuture<Long> normal = experience(playerName, HiscoreEndpoint.NORMAL);
+		CompletableFuture<Long> hardcore = experience(playerName, HiscoreEndpoint.HARDCORE_IRONMAN);
+		CompletableFuture<Long> ultimate = experience(playerName, HiscoreEndpoint.ULTIMATE_IRONMAN);
 
-			return experience(playerName, HiscoreEndpoint.ULTIMATE_IRONMAN).thenApply(ultimateXp ->
-				Optional.of(ultimateXp == ironmanXp ? AccountType.ULTIMATE_IRONMAN : AccountType.IRONMAN));
+		return CompletableFuture.allOf(normal, hardcore, ultimate).thenApply(done ->
+		{
+			if (normal.join() > ironmanXp)
+			{
+				return Optional.empty();
+			}
+			if (hardcore.join() == ironmanXp)
+			{
+				return Optional.of(AccountType.HARDCORE_IRONMAN);
+			}
+			return Optional.of(ultimate.join() == ironmanXp ? AccountType.ULTIMATE_IRONMAN : AccountType.IRONMAN);
 		});
 	}
 
 	private CompletableFuture<Long> experience(String playerName, HiscoreEndpoint endpoint)
 	{
-		return hiscoreClient.lookupAsync(playerName, endpoint).thenApply(HiscoreAccountTypeLookup::overallExperience);
+		// HiscoreClient never completes its future when the hiscores answer with an error, so a timeout is required
+		return hiscoreClient.lookupAsync(playerName, endpoint)
+			.orTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
+			.thenApply(HiscoreAccountTypeLookup::overallExperience);
 	}
 
 	private static long overallExperience(@Nullable HiscoreResult result)

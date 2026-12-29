@@ -42,7 +42,12 @@ public class IronmanMenuIconsPlugin extends Plugin
 	 */
 	static final int MAX_LOOKUPS_PER_MENU = 3;
 
-	private static final long PAUSE_AFTER_FAILURE = TimeUnit.SECONDS.toNanos(30);
+	/**
+	 * One slow or failed lookup is ignored, but this many in a row suggest that the hiscores are down.
+	 */
+	static final int FAILURES_BEFORE_PAUSE = 3;
+
+	private static final long PAUSE_AFTER_FAILURES = TimeUnit.SECONDS.toNanos(10);
 
 	private static final Set<ChatMessageType> PLAYER_CHAT = EnumSet.of(
 		ChatMessageType.PUBLICCHAT,
@@ -79,7 +84,7 @@ public class IronmanMenuIconsPlugin extends Plugin
 	// Everything below except active is only used on the client thread
 	private final AccountTypeCache cache = new AccountTypeCache(System::nanoTime);
 	private final Set<String> pendingLookups = new HashSet<>();
-	private boolean lookupFailed;
+	private int consecutiveFailures;
 	private long lastFailure;
 
 	private volatile boolean active;
@@ -104,7 +109,7 @@ public class IronmanMenuIconsPlugin extends Plugin
 		{
 			cache.clear();
 			pendingLookups.clear();
-			lookupFailed = false;
+			consecutiveFailures = 0;
 		});
 	}
 
@@ -195,11 +200,12 @@ public class IronmanMenuIconsPlugin extends Plugin
 		{
 			log.debug("Hiscores lookup failed", error);
 			cache.putFailure(key);
-			lookupFailed = true;
+			consecutiveFailures++;
 			lastFailure = System.nanoTime();
 		}
 		else
 		{
+			consecutiveFailures = 0;
 			cache.putFromHiscores(key, type.orElse(null));
 		}
 
@@ -249,7 +255,8 @@ public class IronmanMenuIconsPlugin extends Plugin
 	private boolean canLookUp()
 	{
 		return config.hiscoreLookup()
-			&& (!lookupFailed || System.nanoTime() - lastFailure >= PAUSE_AFTER_FAILURE);
+			&& (consecutiveFailures < FAILURES_BEFORE_PAUSE
+				|| System.nanoTime() - lastFailure >= PAUSE_AFTER_FAILURES);
 	}
 
 	/**

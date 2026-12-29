@@ -225,21 +225,58 @@ public class IronmanMenuIconsPluginTest
 	}
 
 	@Test
-	public void failurePausesLookups() throws Exception
+	public void oneFailureDoesNotBlockOtherPlayers() throws Exception
 	{
-		errorCode = 503;
-		MenuEntry[] menu = open("Bob");
-		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-		while (clientThreadQueue.isEmpty())
+		rank(IRON, "Alice", 100);
+		rank(NORMAL, "Alice", 100);
+		failLookup("Bob");
+		assertEquals("<img=2>", iconAfterLookup("Alice"));
+	}
+
+	@Test
+	public void repeatedFailuresPauseLookups() throws Exception
+	{
+		for (int i = 0; i < IronmanMenuIconsPlugin.FAILURES_BEFORE_PAUSE; i++)
 		{
-			assertTrue("failure was never reported", System.nanoTime() < deadline);
-			Thread.sleep(5);
+			failLookup("Bob" + i);
 		}
+		requests.clear();
+		open("Alice");
 		settle();
-		assertEquals("", icon(menu[0]));
+		assertTrue(requests.isEmpty());
+	}
+
+	@Test
+	public void successResetsTheFailureCount() throws Exception
+	{
+		for (int i = 0; i < IronmanMenuIconsPlugin.FAILURES_BEFORE_PAUSE - 1; i++)
+		{
+			failLookup("Bob" + i);
+		}
+		iconAfterLookup("Main");
+		failLookup("Carl");
+		requests.clear();
 		open("Alice");
 		settle();
 		assertEquals(1, requests.size());
+	}
+
+	@Test
+	public void remainingRequestsRunTogether() throws Exception
+	{
+		rank(IRON, "Bob", 100);
+		rank(NORMAL, "Bob", 100);
+		networkGate = new CountDownLatch(1);
+		MenuEntry[] menu = open("Bob");
+		waitForRequests(1);
+		CountDownLatch first = networkGate;
+		networkGate = new CountDownLatch(1);
+		first.countDown();
+		// The second gate is still closed, so these can only all arrive if none waits for another
+		waitForRequests(4);
+		networkGate.countDown();
+		settle();
+		assertEquals("<img=2>", icon(menu[0]));
 	}
 
 	@Test
@@ -318,6 +355,31 @@ public class IronmanMenuIconsPluginTest
 			Mockito.verify(entry, Mockito.never()).setType(any());
 			Mockito.verify(entry, Mockito.never()).setDeprioritized(Mockito.anyBoolean());
 		}
+	}
+
+	private void waitForRequests(int count) throws InterruptedException
+	{
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+		while (requests.size() < count)
+		{
+			assertTrue("only sent " + requests, System.nanoTime() < deadline);
+			Thread.sleep(2);
+		}
+	}
+
+	private void failLookup(String name) throws InterruptedException
+	{
+		errorCode = 503;
+		MenuEntry[] menu = open(name);
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+		while (clientThreadQueue.isEmpty())
+		{
+			assertTrue("failure was never reported", System.nanoTime() < deadline);
+			Thread.sleep(5);
+		}
+		settle();
+		errorCode = 0;
+		assertEquals("", icon(menu[0]));
 	}
 
 	private void rank(String board, String name, long xp)

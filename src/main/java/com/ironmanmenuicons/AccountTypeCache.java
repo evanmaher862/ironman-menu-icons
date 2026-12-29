@@ -15,7 +15,7 @@ class AccountTypeCache
 {
 	static final int MAX_PLAYERS = 2000;
 	static final long HISCORE_LIFETIME = TimeUnit.HOURS.toNanos(1);
-	static final long FAILURE_LIFETIME = TimeUnit.MINUTES.toNanos(1);
+	static final long FAILURE_LIFETIME = TimeUnit.SECONDS.toNanos(5);
 
 	@Value
 	static class Entry
