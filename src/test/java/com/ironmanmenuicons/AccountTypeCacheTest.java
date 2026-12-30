@@ -50,7 +50,9 @@ public class AccountTypeCacheTest
 		cache.putFromHiscores("a", AccountType.IRONMAN);
 		cache.putFromGame("group", AccountType.GROUP_IRONMAN);
 		assertFalse(cache.needsCheck(cache.get("a")));
-		now += AccountTypeCache.HISCORE_LIFETIME;
+		now += AccountTypeCache.CHECK_INTERVAL - 1;
+		assertFalse("once a day is enough", cache.needsCheck(cache.get("a")));
+		now++;
 		assertTrue(cache.needsCheck(cache.get("a")));
 		cache.putFailure("a");
 		assertFalse("a failure waits before trying again", cache.needsCheck(cache.get("a")));
@@ -105,7 +107,7 @@ public class AccountTypeCacheTest
 	{
 		cache.putFromGame("iron bob", AccountType.HARDCORE_GROUP_IRONMAN);
 		cache.putFromHiscores("ult", AccountType.ULTIMATE_IRONMAN);
-		now += AccountTypeCache.HISCORE_LIFETIME;
+		now += AccountTypeCache.CHECK_INTERVAL;
 		AccountTypeCache next = reload(cache, () -> now);
 		assertEquals(AccountType.HARDCORE_GROUP_IRONMAN, next.get("iron bob").getType());
 		assertTrue(next.get("iron bob").isFromGame());

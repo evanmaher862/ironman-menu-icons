@@ -167,7 +167,7 @@ public class IronmanMenuIconsPluginTest
 			binder.bind(Gson.class).toInstance(new Gson());
 			Provider<HiscoreClient> hiscoreClient = binder.getProvider(HiscoreClient.class);
 			binder.bind(HiscoreAccountTypeLookup.class)
-				.toProvider(() -> new HiscoreAccountTypeLookup(hiscoreClient.get(), 300));
+				.toProvider(() -> new HiscoreAccountTypeLookup(hiscoreClient.get(), 60_000, 500));
 			binder.bind(IronmanMenuIconsConfig.class).toInstance(new IronmanMenuIconsConfig()
 			{
 				@Override

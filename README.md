@@ -15,6 +15,15 @@ The plugin uses the first of these that has an answer:
 
 During a hiscores lookup, the standard ironman icon can appear first. It changes to the hardcore or ultimate icon, or disappears for a former ironman, once the rest of the answer arrives. You can close the menu while a lookup is running. The result will be ready the next time you right-click that player.
 
+### Hiscores lookups in detail
+
+- The ironman hiscores are checked first. Most players are not on them, so this is usually the only request.
+- For players who are, the normal, hardcore and ultimate hiscores are checked at the same time. The lookup finishes as soon as the answers settle the account type, without waiting for the rest.
+- A request with no answer after 3 seconds is tried once more, and whichever answer comes first is used. After 12 seconds the plugin gives up on that request.
+- Ironmen are looked up again when you right-click them, at most once a day. Their icon stays visible in the meantime. Group ironmen are never looked up again, because the hiscores cannot confirm them.
+- Players who are not found on the ironman hiscores are looked up again after an hour. This is never saved.
+- After three failed lookups in a row, new lookups pause for 10 seconds.
+
 ## Settings
 
 | Setting | Default | What it does |
@@ -34,7 +43,8 @@ If you change the setting while the plugin itself is turned off, the saved names
 - A remembered group ironman who leaves the mode keeps their icon until they talk in public chat near you, or until 90 days have passed.
 - If a remembered player changes their name, the old name keeps its icon until it is checked again or expires.
 - If several RuneLite windows are open, each keeps its own list and the last one to save replaces the file. To delete the saved names, turn the setting off in every open window, or close the others first.
-- After three failed lookups in a row, new lookups pause for 10 seconds.
+- An ironman who loses hardcore or ultimate status can keep the old icon for up to a day, or longer if you do not right-click them, unless the game shows their new icon or armour first.
+- When the hiscores are slow or down, an icon can take several seconds or not appear at all. If a lookup fails after the standard icon has appeared, that icon stays until the menu closes and the result is not remembered.
 - Nothing is shown in the Wilderness, on PvP worlds or in other PvP areas, because Jagex does not allow extra information about possible opponents.
 - Nothing is shown on worlds with separate characters, such as Leagues and Deadman.
 
@@ -54,6 +64,14 @@ Only ironmen are saved, never other players, locations or messages. Names are re
 The plugin only adds an icon to the text of menu entries. It never adds, removes or reorders them.
 
 ## Changes
+
+### 1.1.1
+
+- Hiscores requests that get no answer within 3 seconds are tried once more automatically.
+- Slow answers are used for up to 12 seconds, instead of being thrown away after 5.
+- Lookups finish as soon as the account type is settled, so one slow or failed answer is less likely to hold them up.
+- Ironmen found on the hiscores are looked up again once a day instead of every hour.
+- The README explains how hiscores lookups work.
 
 ### 1.1.0
 

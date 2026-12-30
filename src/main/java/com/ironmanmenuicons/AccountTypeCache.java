@@ -21,6 +21,13 @@ class AccountTypeCache
 	 * An ironman is forgotten when nothing has confirmed their type for this long.
 	 */
 	static final long IRONMAN_LIFETIME = TimeUnit.DAYS.toMillis(90);
+	/**
+	 * How long before an ironman is looked up on the hiscores again.
+	 */
+	static final long CHECK_INTERVAL = TimeUnit.DAYS.toMillis(1);
+	/**
+	 * How long players who do not appear to be ironmen are remembered, by where that came from.
+	 */
 	static final long HISCORE_LIFETIME = TimeUnit.HOURS.toMillis(1);
 	static final long GAME_LIFETIME = TimeUnit.DAYS.toMillis(1);
 	static final long FAILURE_LIFETIME = TimeUnit.SECONDS.toMillis(5);
@@ -43,6 +50,11 @@ class AccountTypeCache
 		 */
 		long checkAgainAt;
 	}
+
+	/**
+	 * Seeing the same ironman again only causes a new save after this long.
+	 */
+	private static final long SAVE_AGAIN_AFTER = TimeUnit.HOURS.toMillis(1);
 
 	private final LongSupplier clock;
 	private final Map<String, Entry> ironmen = limitedMap(MAX_IRONMEN);
@@ -120,7 +132,7 @@ class AccountTypeCache
 		else if (knownFromGame)
 		{
 			// Many ironmen are not ranked, so not finding one the game showed us proves nothing
-			ironmen.put(key, new Entry(existing.type, true, existing.confirmedAt, now + GAME_LIFETIME));
+			ironmen.put(key, new Entry(existing.type, true, existing.confirmedAt, now + CHECK_INTERVAL));
 		}
 		else
 		{
@@ -166,8 +178,7 @@ class AccountTypeCache
 			}
 			else if (get(key) == null)
 			{
-				ironmen.put(key, new Entry(entry.type, entry.fromGame, confirmedAt,
-					confirmedAt + checkInterval(entry.fromGame)));
+				ironmen.put(key, new Entry(entry.type, entry.fromGame, confirmedAt, confirmedAt + CHECK_INTERVAL));
 			}
 		});
 	}
@@ -195,10 +206,10 @@ class AccountTypeCache
 	{
 		long now = clock.getAsLong();
 		others.remove(key);
-		Entry previous = ironmen.put(key, new Entry(type, fromGame, now, now + checkInterval(fromGame)));
+		Entry previous = ironmen.put(key, new Entry(type, fromGame, now, now + CHECK_INTERVAL));
 		// A chatty ironman should not cause a write for every message
 		if (previous == null || previous.type != type || previous.fromGame != fromGame
-			|| now - previous.confirmedAt >= HISCORE_LIFETIME)
+			|| now - previous.confirmedAt >= SAVE_AGAIN_AFTER)
 		{
 			unsavedChanges = true;
 		}
@@ -211,11 +222,6 @@ class AccountTypeCache
 			unsavedChanges = true;
 		}
 		others.put(key, entry);
-	}
-
-	private static long checkInterval(boolean fromGame)
-	{
-		return fromGame ? GAME_LIFETIME : HISCORE_LIFETIME;
 	}
 
 	private static Map<String, Entry> limitedMap(int maxSize)

@@ -1,5 +1,7 @@
 package com.ironmanmenuicons;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -21,20 +23,26 @@ import net.runelite.client.hiscore.Skill;
 class HiscoreAccountTypeLookup
 {
 	private static final long NOT_RANKED = -1;
-	private static final long TIMEOUT_MILLIS = 5_000;
+	/**
+	 * How long to wait for an answer before asking once more. The first answer is still used if it arrives.
+	 */
+	private static final long RETRY_MILLIS = 3_000;
+	private static final long TIMEOUT_MILLIS = 12_000;
 
 	private final HiscoreClient hiscoreClient;
+	private final long retryMillis;
 	private final long timeoutMillis;
 
 	@Inject
 	HiscoreAccountTypeLookup(HiscoreClient hiscoreClient)
 	{
-		this(hiscoreClient, TIMEOUT_MILLIS);
+		this(hiscoreClient, RETRY_MILLIS, TIMEOUT_MILLIS);
 	}
 
-	HiscoreAccountTypeLookup(HiscoreClient hiscoreClient, long timeoutMillis)
+	HiscoreAccountTypeLookup(HiscoreClient hiscoreClient, long retryMillis, long timeoutMillis)
 	{
 		this.hiscoreClient = hiscoreClient;
+		this.retryMillis = retryMillis;
 		this.timeoutMillis = timeoutMillis;
 	}
 
@@ -64,26 +72,86 @@ class HiscoreAccountTypeLookup
 		CompletableFuture<Long> hardcore = experience(playerName, HiscoreEndpoint.HARDCORE_IRONMAN);
 		CompletableFuture<Long> ultimate = experience(playerName, HiscoreEndpoint.ULTIMATE_IRONMAN);
 
-		return CompletableFuture.allOf(normal, hardcore, ultimate).thenApply(done ->
+		CompletableFuture<Optional<AccountType>> type = new CompletableFuture<>();
+		List<CompletableFuture<Long>> answers = Arrays.asList(normal, hardcore, ultimate);
+		for (CompletableFuture<Long> answer : answers)
 		{
-			if (normal.join() > ironmanXp)
+			answer.whenComplete((xp, error) ->
 			{
-				return Optional.empty();
-			}
-			if (hardcore.join() == ironmanXp)
-			{
-				return Optional.of(AccountType.HARDCORE_IRONMAN);
-			}
-			return Optional.of(ultimate.join() == ironmanXp ? AccountType.ULTIMATE_IRONMAN : AccountType.IRONMAN);
-		});
+				if (error != null)
+				{
+					type.completeExceptionally(error);
+					return;
+				}
+
+				// Finish as soon as the answers so far settle it, so one slow answer does not hold up the others
+				Optional<AccountType> decided = decide(ironmanXp, valueOf(normal), valueOf(hardcore), valueOf(ultimate));
+				if (decided != null)
+				{
+					type.complete(decided);
+				}
+			});
+		}
+
+		// Stops the second attempt for answers that are no longer needed
+		type.whenComplete((result, error) -> answers.forEach(answer -> answer.cancel(false)));
+		return type;
+	}
+
+	/**
+	 * Each experience value is null while it is not known yet.
+	 *
+	 * @return null if the known values do not settle the account type
+	 */
+	@Nullable
+	private static Optional<AccountType> decide(long ironmanXp, @Nullable Long normalXp, @Nullable Long hardcoreXp,
+		@Nullable Long ultimateXp)
+	{
+		if (normalXp == null)
+		{
+			return null;
+		}
+		if (normalXp > ironmanXp)
+		{
+			return Optional.empty();
+		}
+		if (hardcoreXp != null && hardcoreXp == ironmanXp)
+		{
+			return Optional.of(AccountType.HARDCORE_IRONMAN);
+		}
+		if (ultimateXp != null && ultimateXp == ironmanXp)
+		{
+			return Optional.of(AccountType.ULTIMATE_IRONMAN);
+		}
+		return hardcoreXp != null && ultimateXp != null ? Optional.of(AccountType.IRONMAN) : null;
+	}
+
+	@Nullable
+	private static Long valueOf(CompletableFuture<Long> answer)
+	{
+		return answer.isDone() && !answer.isCompletedExceptionally() ? answer.join() : null;
 	}
 
 	private CompletableFuture<Long> experience(String playerName, HiscoreEndpoint endpoint)
 	{
-		// HiscoreClient never completes its future when the hiscores answer with an error, so a timeout is required
-		return hiscoreClient.lookupAsync(playerName, endpoint)
-			.orTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
-			.thenApply(HiscoreAccountTypeLookup::overallExperience);
+		// HiscoreClient never completes its future when the hiscores answer with an error, so a failed request looks
+		// the same as a slow one. Ask a second time, and use whichever answer comes first.
+		CompletableFuture<Long> answer = new CompletableFuture<>();
+		request(playerName, endpoint, answer);
+		CompletableFuture.delayedExecutor(retryMillis, TimeUnit.MILLISECONDS).execute(() ->
+		{
+			if (!answer.isDone())
+			{
+				request(playerName, endpoint, answer);
+			}
+		});
+		return answer.orTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
+	}
+
+	private void request(String playerName, HiscoreEndpoint endpoint, CompletableFuture<Long> answer)
+	{
+		hiscoreClient.lookupAsync(playerName, endpoint).thenAccept(result ->
+			answer.complete(overallExperience(result)));
 	}
 
 	private static long overallExperience(@Nullable HiscoreResult result)
