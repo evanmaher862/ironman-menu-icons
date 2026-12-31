@@ -6,10 +6,10 @@ Works for ironmen, hardcore ironmen, ultimate ironmen and group ironmen, includi
 
 ## How it knows
 
-The plugin uses the first of these that has an answer:
+Chat and armour come straight from the game, so the plugin prefers those, and the newest one wins. Otherwise it uses remembered players, then the hiscores:
 
 1. **Chat.** If a player talks near you, in a private message, or in a friends or clan chat, the plugin uses the icon from their message.
-2. **Armour.** If a player is wearing any piece of ironman armour, the plugin uses the matching icon. Each set belongs to one account type, and players lose it when they give up ironman status.
+2. **Armour.** If a player wearing any piece of ironman armour comes into view, the plugin remembers the matching icon. You do not need to right-click them while they are wearing it. Each set belongs to one account type, and players lose it when they give up ironman status.
 3. **Remembered players.** Ironmen you have come across before are recognised right away, even after restarting RuneLite.
 4. **Hiscores.** Otherwise the plugin looks up the player's name on the official Old School RuneScape hiscores.
 
@@ -37,15 +37,16 @@ If you change the setting while the plugin itself is turned off, the saved names
 
 ## Limits
 
-- Group ironmen cannot be looked up by name on the hiscores. They are recognised once they have talked near you or you have right-clicked them while they were wearing group ironman armour.
+- Group ironmen cannot be looked up by name on the hiscores. They are recognised once they have talked near you or you have seen them wearing group ironman armour.
 - Ironmen who are not ranked on the ironman hiscores are also only recognised from chat or armour.
+- An unranked group ironman who started as a solo ironman can look like a former ironman on the hiscores, so no icon is shown until chat or armour identifies them.
 - A player who gave up ironman status can be shown as an ironman until they gain experience and the hiscores update.
-- A remembered group ironman who leaves the mode keeps their icon until they talk in public chat near you, or until 90 days have passed.
+- A remembered group ironman who leaves the mode keeps their icon until they talk in public chat near you, you see them in a different type of ironman armour, or 90 days have passed.
 - If a remembered player changes their name, the old name keeps its icon until it is checked again or expires.
 - If several RuneLite windows are open, each keeps its own list and the last one to save replaces the file. To delete the saved names, turn the setting off in every open window, or close the others first.
 - An ironman who loses hardcore or ultimate status can keep the old icon for up to a day, or longer if you do not right-click them, unless the game shows their new icon or armour first.
 - When the hiscores are slow or down, an icon can take several seconds or not appear at all. If a lookup fails after the standard icon has appeared, that icon stays until the menu closes and the result is not remembered.
-- Nothing is shown in the Wilderness, on PvP worlds or in other PvP areas, because Jagex does not allow extra information about possible opponents.
+- Nothing is shown in the Wilderness, on PvP worlds or in other PvP areas, because Jagex does not allow extra information about possible opponents. Armour is not checked there either.
 - Nothing is shown on worlds with separate characters, such as Leagues and Deadman.
 
 ## Privacy
@@ -59,11 +60,18 @@ If you change the setting while the plugin itself is turned off, the saved names
 - whether it came from the game or the hiscores
 - when it was last confirmed
 
-Only ironmen are saved, never other players, locations or messages. Names are removed 90 days after they were last confirmed, and at most 10,000 are kept. To clear the list, turn the setting off.
+This includes ironmen the plugin recognised from chat or armour, even if you never right-clicked them. Other players, locations and messages are never saved. Names are removed 90 days after they were last confirmed, and at most 10,000 are kept. To clear the list, turn the setting off.
 
 The plugin only adds an icon to the text of menu entries. It never adds, removes or reorders them.
 
 ## Changes
+
+### 1.2.0
+
+- Notices ironman armour on players who come into view, without a right-click. This recognises more group ironmen.
+- A remembered icon is updated when a player is seen in a different type of ironman armour, for example after a group loses hardcore status.
+- The saved file is no longer rewritten every time RuneLite starts.
+- Added a Plugin Hub icon.
 
 ### 1.1.1
 

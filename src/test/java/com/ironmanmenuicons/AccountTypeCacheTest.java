@@ -87,6 +87,24 @@ public class AccountTypeCacheTest
 	}
 
 	@Test
+	public void newestTypeFromTheGameWins()
+	{
+		cache.putFromGame("a", AccountType.HARDCORE_GROUP_IRONMAN);
+		cache.confirmFromGame("a", AccountType.GROUP_IRONMAN);
+		assertEquals(AccountType.GROUP_IRONMAN, type("a"));
+	}
+
+	@Test
+	public void beingSeenAgainKeepsAGroupIronmanRemembered()
+	{
+		cache.putFromGame("a", AccountType.GROUP_IRONMAN);
+		now += AccountTypeCache.IRONMAN_LIFETIME - 1;
+		cache.confirmFromGame("a", AccountType.GROUP_IRONMAN);
+		now += AccountTypeCache.IRONMAN_LIFETIME - 1;
+		assertNotNull(cache.get("a"));
+	}
+
+	@Test
 	public void savesOnlyIronmenAndOnlyWhenChanged()
 	{
 		assertNull(cache.takeUnsaved());

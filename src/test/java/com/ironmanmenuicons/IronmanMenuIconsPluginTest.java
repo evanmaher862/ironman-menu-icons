@@ -28,6 +28,8 @@ import net.runelite.api.PlayerComposition;
 import net.runelite.api.WorldType;
 import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.MenuOpened;
+import net.runelite.api.events.PlayerChanged;
+import net.runelite.api.events.PlayerSpawned;
 import net.runelite.api.gameval.ItemID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.api.kit.KitType;
@@ -83,6 +85,7 @@ public class IronmanMenuIconsPluginTest
 	 * Stands in for the file. Null when it does not exist.
 	 */
 	private Map<String, AccountTypeCache.Entry> file;
+	private int saves;
 	private Injector injector;
 
 	private class TestPlugin extends IronmanMenuIconsPlugin
@@ -102,6 +105,7 @@ public class IronmanMenuIconsPluginTest
 				void save(Map<String, AccountTypeCache.Entry> ironmen)
 				{
 					file = ironmen;
+					saves++;
 				}
 
 				@Override
@@ -504,6 +508,81 @@ public class IronmanMenuIconsPluginTest
 	}
 
 	@Test
+	public void armourIsNoticedWithoutARightClick() throws Exception
+	{
+		eventBus.post(new PlayerSpawned(player("Gim", ItemID.GROUP_IRONMAN_HELM)));
+		eventBus.post(new PlayerChanged(player("Hard gim", ItemID.HARDCORE_GROUP_IRONMAN_HELM)));
+		eventBus.post(new PlayerChanged(player("Main", ItemID.RUNE_FULL_HELM)));
+		assertEquals("<img=41>", icon(open("Gim")[0]));
+		assertEquals("<img=42>", icon(open("Hard gim")[0]));
+		settle();
+		assertTrue(requests.isEmpty());
+		stop();
+		assertEquals(new java.util.HashSet<>(Arrays.asList("gim", "hard gim")), file.keySet());
+	}
+
+	@Test
+	public void armourIsNotNoticedInPvpOrOnYourself()
+	{
+		lookupEnabled = false;
+		Player self = player("Self", ItemID.IRONMAN_HELM);
+		when(client.getLocalPlayer()).thenReturn(self);
+		eventBus.post(new PlayerChanged(self));
+		when(client.getVarbitValue(VarbitID.INSIDE_WILDERNESS)).thenReturn(1);
+		eventBus.post(new PlayerSpawned(player("Wildy", ItemID.IRONMAN_HELM)));
+		when(client.getVarbitValue(VarbitID.INSIDE_WILDERNESS)).thenReturn(0);
+		when(client.getWorldType()).thenReturn(EnumSet.of(WorldType.SEASONAL));
+		eventBus.post(new PlayerSpawned(player("League", ItemID.IRONMAN_HELM)));
+		stop();
+		assertTrue(file == null || file.isEmpty());
+	}
+
+	@Test
+	public void incompletePlayersAreIgnored()
+	{
+		eventBus.post(new PlayerSpawned(mock(Player.class)));
+		eventBus.post(new PlayerSpawned(player(null, ItemID.IRONMAN_HELM)));
+		stop();
+		assertTrue(file == null || file.isEmpty());
+	}
+
+	@Test
+	public void savedTypeIsReplacedByNewerArmour()
+	{
+		chat(ChatMessageType.PUBLICCHAT, "<img=42>Gim");
+		chat(ChatMessageType.PUBLICCHAT, "<img=42>Other");
+		stop();
+		start();
+		eventBus.post(new PlayerChanged(player("Gim", ItemID.GROUP_IRONMAN_HELM)));
+		assertEquals("<img=41>", icon(open("Gim")[0]));
+		MenuEntry other = entry("Other");
+		wear(other, KitType.HEAD, ItemID.GROUP_IRONMAN_HELM);
+		assertEquals("<img=41>", icon(open(other)[0]));
+	}
+
+	@Test
+	public void startingDoesNotRewriteAnUnchangedFile()
+	{
+		chat(ChatMessageType.PUBLICCHAT, "<img=41>Gim");
+		stop();
+		int before = saves;
+		start();
+		stop();
+		assertEquals(before, saves);
+	}
+
+	private static Player player(String name, int helmet)
+	{
+		PlayerComposition composition = mock(PlayerComposition.class);
+		when(composition.getEquipmentId(any())).thenReturn(-1);
+		when(composition.getEquipmentId(KitType.HEAD)).thenReturn(helmet);
+		Player player = mock(Player.class);
+		when(player.getName()).thenReturn(name);
+		when(player.getPlayerComposition()).thenReturn(composition);
+		return player;
+	}
+
+	@Test
 	public void ordinaryArmourIsIgnored() throws Exception
 	{
 		MenuEntry entry = entry("Bob");
@@ -531,7 +610,7 @@ public class IronmanMenuIconsPluginTest
 	public void closingTheClientSaves()
 	{
 		chat(ChatMessageType.PUBLICCHAT, "<img=41>Gim");
-		assertTrue(file.isEmpty());
+		assertTrue(file == null || file.isEmpty());
 		ClientShutdown event = new ClientShutdown();
 		eventBus.post(event);
 		assertEquals(1, event.getTasks().size());
@@ -544,6 +623,10 @@ public class IronmanMenuIconsPluginTest
 		chat(ChatMessageType.PUBLICCHAT, "<img=41>Gim");
 		eventBus.post(new ClientShutdown());
 		assertFalse(file.isEmpty());
+		setSaving(false);
+		assertNull(file);
+		setSaving(true);
+		assertEquals("saved again", java.util.Collections.singleton("gim"), file.keySet());
 		setSaving(false);
 		assertNull(file);
 		chat(ChatMessageType.PUBLICCHAT, "<img=2>Bob");
@@ -576,6 +659,7 @@ public class IronmanMenuIconsPluginTest
 	{
 		stop();
 		long lastWeek = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(7);
+		file = new HashMap<>();
 		file.put("bob", new AccountTypeCache.Entry(AccountType.IRONMAN, false, lastWeek, 0));
 		file.put("gim", new AccountTypeCache.Entry(AccountType.GROUP_IRONMAN, true, lastWeek, 0));
 		start();

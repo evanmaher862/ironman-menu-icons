@@ -114,6 +114,20 @@ class AccountTypeCache
 		}
 	}
 
+	/**
+	 * Like {@link #putFromGame}, but does nothing if the game already showed the same type recently. The newest type
+	 * always wins, because players can lose hardcore status or change mode.
+	 */
+	synchronized void confirmFromGame(String key, AccountType type)
+	{
+		Entry existing = get(key);
+		if (existing == null || !existing.fromGame || existing.type != type
+			|| clock.getAsLong() - existing.confirmedAt >= CHECK_INTERVAL)
+		{
+			putFromGame(key, type);
+		}
+	}
+
 	synchronized void putFromHiscores(String key, @Nullable AccountType type)
 	{
 		long now = clock.getAsLong();

@@ -20,6 +20,8 @@ import net.runelite.api.Player;
 import net.runelite.api.WorldType;
 import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.MenuOpened;
+import net.runelite.api.events.PlayerChanged;
+import net.runelite.api.events.PlayerSpawned;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
@@ -174,13 +176,13 @@ public class IronmanMenuIconsPlugin extends Plugin
 			{
 				loaded = false;
 				store.delete();
+				// Nothing is on disk any more, so everything needs saving if this is turned back on
+				cache.markUnsaved();
 			}
 			else if (!loaded)
 			{
 				cache.addSaved(store.load());
 				loaded = true;
-				// Includes anyone seen while saving was turned off
-				cache.markUnsaved();
 				saveChanges();
 			}
 		}
@@ -242,6 +244,41 @@ public class IronmanMenuIconsPlugin extends Plugin
 	}
 
 	@Subscribe
+	public void onPlayerSpawned(PlayerSpawned event)
+	{
+		rememberArmour(event.getPlayer());
+	}
+
+	/**
+	 * Posted when a player's appearance changes, such as when they put on armour.
+	 */
+	@Subscribe
+	public void onPlayerChanged(PlayerChanged event)
+	{
+		rememberArmour(event.getPlayer());
+	}
+
+	/**
+	 * Remembers players in view who wear ironman armour. Nothing is shown until their menu is opened.
+	 */
+	private void rememberArmour(Player player)
+	{
+		// Checked first because almost nobody wears it
+		AccountType worn = IronmanArmour.getType(player);
+		if (worn == null || player == client.getLocalPlayer() || !isAllowedHere())
+		{
+			return;
+		}
+
+		String name = player.getName();
+		String key = name == null ? "" : MenuTargets.toKey(name);
+		if (!key.isEmpty())
+		{
+			cache.confirmFromGame(key, worn);
+		}
+	}
+
+	@Subscribe
 	public void onMenuOpened(MenuOpened event)
 	{
 		targetsWithOurIcon.clear();
@@ -293,18 +330,11 @@ public class IronmanMenuIconsPlugin extends Plugin
 	@Nullable
 	private AccountTypeCache.Entry findKnown(String key, Player player)
 	{
-		AccountTypeCache.Entry known = cache.get(key);
-		if (known != null && known.getType() != null && known.isFromGame() && !cache.needsCheck(known))
-		{
-			return known;
-		}
-
 		AccountType worn = IronmanArmour.getType(player);
-		if (worn == null)
+		if (worn != null)
 		{
-			return known;
+			cache.confirmFromGame(key, worn);
 		}
-		cache.putFromGame(key, worn);
 		return cache.get(key);
 	}
 
